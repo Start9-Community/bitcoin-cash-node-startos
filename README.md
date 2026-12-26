@@ -94,16 +94,20 @@ Five settings in `bitcoin.conf` are asserted by the package and not left to the 
 
 Tor, and **only when the configuration actually uses it**.
 
-| Configuration                                                       | Tor dependency              |
-| ------------------------------------------------------------------- | --------------------------- |
-| An `.onion` external address is set, or onion is an allowed network | Tor `>=0.4.9.11:4`, running |
-| Neither                                                             | Not a dependency at all     |
+| Configuration                                                                              | Tor dependency              |
+| ------------------------------------------------------------------------------------------ | --------------------------- |
+| The Peer interface or `externalip` has an `.onion` address, or onion is an allowed network | Tor `>=0.4.9.11:4`, running |
+| Neither                                                                                    | Not a dependency at all     |
 
 The dependency follows the networking configuration. The package watches the Tor SOCKS port on the internal bridge and uses port 9050 while Tor is absent. It passes the bridge IP from `getOsIp`, since BCHN refuses a hostname in `-proxy` and `-onion` with `-dns=0`. Only a change in the port restarts BCHN when the Tor binding changes.
 
 An absent Tor proxy does not stop BCHN from starting. BCHN can still connect to clearnet peers if the configuration allows them.
 
 **Inbound onion comes from the Tor service, not from BCHN.** `-listenonion` is force-disabled, because BCHN would try to reach a Tor control port on TCP that the Tor package does not offer — it exposes a Unix socket instead. The onion address is published by attaching Tor to the Peer interface, which is the platform's own mechanism.
+
+**The package passes eligible Peer onion addresses as `-externalip`.** BCHN reads its own addresses at startup, so a change to the generated arguments restarts the node. Manual `externalip` entries remain in `bitcoin.conf`.
+
+**Manual announcement policy takes precedence.** The package leaves announcements to BCHN when Allowed Networks excludes Tor or `bitcoin.conf` uses `noexternalip`, custom listening settings, a network-section `onlynet` override, or options the INI reader cannot resolve (such as `includeconf`). Outside Tor-only mode, an automatic `-externalip` gets `-discover=1` only when BCHN would otherwise use its default clearnet discovery. Explicit `discover`, `proxy`, and `externalip` settings keep BCHN's own discovery behavior.
 
 ## Network Access and Interfaces
 
@@ -201,13 +205,13 @@ Mempool size and expiry, relay fee, and excessive block size. Writes `bitcoin.co
 
 ### Maintenance — five actions
 
-| Action                   | Availability   | What it does                                                 |
-| ------------------------ | -------------- | ------------------------------------------------------------ |
-| Reindex Blockchain       | any            | Restarts, then re-verifies every block from genesis          |
-| Reindex Chainstate       | any            | Rebuilds the UTXO set from existing blocks; not when pruning |
+| Action                   | Availability   | What it does                                                  |
+| ------------------------ | -------------- | ------------------------------------------------------------- |
+| Reindex Blockchain       | any            | Restarts, then re-verifies every block from genesis           |
+| Reindex Chainstate       | any            | Rebuilds the UTXO set from existing blocks; not when pruning  |
 | Delete Peer List         | `only-stopped` | Removes the selected network's cached peer list (`peers.dat`) |
-| Delete Transaction Index | `only-stopped` | Removes the selected network's transaction index             |
-| Delete Test Network Data | `only-stopped` | Deletes blocks, chainstate, and indexes, not wallets         |
+| Delete Transaction Index | `only-stopped` | Removes the selected network's transaction index              |
+| Delete Test Network Data | `only-stopped` | Deletes blocks, chainstate, and indexes, not wallets          |
 
 - **Reindex Blockchain is the expensive one** — hours to days. Reach for Reindex Chainstate first: it rebuilds only the UTXO set from blocks already on disk and is far quicker. It is disabled while a Prune Target is set, because BCHN needs every block for it. Both set a one-shot flag and restart.
 - **A full reindex retries until BCHN has a saved block index.** BCHN can mark an interrupted scan as finished on shutdown. The package keeps `-reindex` until `getmempoolinfo` reports that BCHN has finished importing and connecting the imported chain, then flushes the index with `gettxoutsetinfo`. A stop or crash before this checkpoint retries the full rebuild; a restart after it does not. `-reindex-chainstate` is removed once the RPC answers. Changing networks cancels the old network's pending request.
@@ -241,18 +245,18 @@ The sync and peer checks poll every 30 seconds normally and every 5 while starti
 
 **"Peer Connections" reports `loading`, not failure, below three peers.** A node that has just started legitimately has none, and being briefly under-connected is not a fault.
 
-**"Tor" and "Clearnet" both distinguish outbound-only from inbound-and-outbound** by whether a matching external address is advertised — an onion for the first, a public IP for the second. Either reports itself excluded when the allowed-networks setting rules it out, which is a configuration state rather than a failure. Tor additionally reports whether the Tor package is installed and running, tracked live so installing Tor changes the reading without restarting the node.
+**"Tor" reports how an onion address is configured for announcement**, not whether peers can reach it. It distinguishes an automatic Peer interface announcement from an onion `externalip` in `bitcoin.conf`. It also reports whether the Tor package is installed and running. **"Clearnet"** looks for a non-onion `externalip` in `bitcoin.conf`. Either reports itself excluded when Allowed Networks rules it out.
 
 ## Backups and Restore
 
 The `main` volume is copied with these paths left out at the root of each network's data directory:
 
-| Excluded                            | Contents                               |
-| ----------------------------------- | -------------------------------------- |
+| Excluded                             | Contents                               |
+| ------------------------------------ | -------------------------------------- |
 | `blocks/`, `chainstate/`, `indexes/` | Downloaded or derived chain data       |
 | `peers.dat`, `banlist.dat`           | Peer addresses and bans                |
 | `fee_estimates.dat`, `mempool.dat`   | Fee estimates and pending transactions |
-| `debug.log`                         | Log output                             |
+| `debug.log`                          | Log output                             |
 
 Mainnet uses the volume root; the other networks use `testnet3/`, `testnet4/`, `scalenet/`, `chipnet/`, and `regtest/`. The exclusions match those exact paths, not names inside wallet directories. The backup keeps `wallet.dat` and named wallets, along with `bitcoin.conf` and `store.json`.
 
@@ -293,7 +297,7 @@ file_models:
   - rpc.json
 startos_managed_env_vars: [] # settings are passed as bitcoind flags
 dependencies:
-  - tor # required when an .onion externalip is set or onion is an allowed network (the default)
+  - tor # required when the Peer interface or externalip has an .onion, or onion is an allowed network (the default)
 interfaces:
   rpc: { type: api, port: 8332 }
   peer: { type: p2p, port: 8333 }

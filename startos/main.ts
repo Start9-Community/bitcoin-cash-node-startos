@@ -8,11 +8,15 @@ import {
   Network,
   GetBlockchainInfo,
   GetPeerInfo,
+  isOnionAddress,
   mainMounts,
+  peerOnions,
 } from './utils'
 import {
   bitcoinConfArgs,
   bitcoinConfFile,
+  customListen,
+  onionArgs,
   quotedBlockNotify,
 } from './fileModels/bitcoin.conf'
 import { storeJson } from './fileModels/store.json'
@@ -71,30 +75,31 @@ export const main = sdk.setupMain(async ({ effects }) => {
     return { cancel: false }
   })
 
-  const onlynetList: string[] = (
-    [
-      (bitcoinConf?.onlynet as string[] | string | undefined) ?? [],
-    ] as string[][]
-  )
-    .flat()
-    .filter(Boolean)
+  const onlynetList = bitcoinConf?.onlynet?.filter(Boolean) ?? []
   const onlynetActive = onlynetList.length > 0
-
-  const externalip: (string | undefined)[] =
-    ((bitcoinConf?.raw as Record<string, unknown> | undefined)?.externalip as
-      | (string | undefined)[]
-      | undefined) ?? []
+  const onionAllowed = !onlynetActive || onlynetList.includes('onion')
+  const externalip = bitcoinConf?.raw?.externalip ?? []
 
   // ── Tor mode selection ─────────────────────────────────────────────────────
   // tor-startos exposes SOCKS5 on TCP 9050 but its control interface is a
   // Unix socket (/var/lib/tor/control.sock), not TCP 9051. BCHN's
   // `-listenonion=1` (default when listening) tries 127.0.0.1:9051 inside the
   // BCHN container and fails silently — explicitly disable it. Inbound .onion
-  // is published via the Tor service's URL plugin attached to the Peer interface.
+  // is published via the Tor service's URL plugin attached to the Peer interface,
+  // and announced with -externalip.
   //
   // When the user restricts Allowed Networks to Tor only, route everything via
   // SOCKS so clearnet DNS-seed / addrman fallbacks don't leak the node IP.
   const torOnly = onlynetList.length === 1 && onlynetList[0] === 'onion'
+  const nonDefaultListen = (await customListen.const(effects)) ?? true
+  const peerOnionArgs = onionAllowed
+    ? await utils.Watchable.combine(
+        effects,
+        [peerOnions(effects)],
+        ([onions]) =>
+          onionArgs(bitcoinConf, network, onions, torOnly, nonDefaultListen),
+      ).const()
+    : []
 
   // ── Build command args ─────
   const daemonArgs: string[] = [
@@ -109,6 +114,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
     '-listenonion=0',
     ...(torOnly ? [`-proxy=${torSocks}`, '-dnsseed=0', '-dns=0'] : []),
     ...bitcoinConfArgs(bitcoinConf, network, blocknotify),
+    ...peerOnionArgs,
   ]
 
   const nodeSub = sdk.SubContainer.of(
@@ -352,14 +358,13 @@ export const main = sdk.setupMain(async ({ effects }) => {
               result: 'disabled' as const,
               message: 'Tor is not running',
             }
-          if (onlynetActive && !onlynetList.includes('onion'))
-            return excludedByOnlynet()
-          return {
-            result: 'success' as const,
-            message: externalip.some((ip) => ip?.includes('.onion'))
-              ? 'Inbound and outbound connections'
-              : 'Outbound only. Add an onion address to enable inbound.',
-          }
+          if (!onionAllowed) return excludedByOnlynet()
+          const message = peerOnionArgs.length
+            ? 'Peer interface onion address configured for announcement'
+            : externalip.some(isOnionAddress)
+              ? 'Onion external address set in bitcoin.conf'
+              : 'No automatic onion announcement'
+          return { result: 'success' as const, message }
         },
       },
       requires: [],
@@ -376,7 +381,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
             return excludedByOnlynet()
           return {
             result: 'success' as const,
-            message: externalip.some((ip) => ip && !ip.includes('.onion'))
+            message: externalip.some((ip) => ip && !isOnionAddress(ip))
               ? 'Inbound and outbound connections'
               : 'Outbound only. Publish an IP address to enable inbound.',
           }

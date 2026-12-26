@@ -568,6 +568,14 @@ export const quotedBlockNotify = bitcoinConfText.read((text) => {
   }
 })
 
+// The INI model normalizes listen and strips quotes that BCHN preserves.
+export const customListen = bitcoinConfText.read((text) =>
+  Array.from(
+    text.matchAll(/^[ \t]*(?:\w+\.)?listen[ \t]*=([^#\r\n]*)/gm),
+    ([, value]) => value.trim(),
+  ).some((value) => value !== '' && value !== '1'),
+)
+
 function unrecognizedSection(raw: Record<string, unknown>): boolean {
   return Object.entries(raw).some(
     ([key, value]) =>
@@ -579,6 +587,32 @@ function unrecognizedSection(raw: Record<string, unknown>): boolean {
   )
 }
 
+/** What the user's own bitcoin.conf sets for a network. */
+function userOptions(
+  conf: T.DeepPartial<typeof fullConfigSpec._TYPE>,
+  network: Network,
+) {
+  const raw: Record<string, unknown> = conf.raw ?? {}
+  const section = confSection[network]
+  const sectionValues = raw[section] as Record<string, unknown> | undefined
+  const inSection = (key: string) =>
+    sectionValues?.[key] !== undefined || raw[`${section}.${key}`] !== undefined
+  const negated = (key: string) =>
+    raw[`no${key}`] !== undefined || inSection(`no${key}`)
+  return {
+    raw,
+    inSection,
+    negated,
+    has: (key: string) =>
+      raw[key] !== undefined || inSection(key) || negated(key),
+    /** BCHN may read options from the file that the package cannot see. */
+    incomplete:
+      raw.includeconf !== undefined ||
+      inSection('includeconf') ||
+      unrecognizedSection(raw),
+  }
+}
+
 /** Mirrors form options only where the package can honor BCHN's precedence. */
 export function bitcoinConfArgs(
   conf: T.DeepPartial<typeof fullConfigSpec._TYPE> | null,
@@ -586,21 +620,9 @@ export function bitcoinConfArgs(
   blocknotify: string | null,
 ): string[] {
   if (!conf) return []
-  const raw: Record<string, unknown> = conf.raw ?? {}
-  const section = confSection[network]
-  const sectionValues = raw[section] as Record<string, unknown> | undefined
-  const inSection = (key: string) =>
-    sectionValues?.[key] !== undefined || raw[`${section}.${key}`] !== undefined
+  const { raw, inSection, negated, incomplete } = userOptions(conf, network)
+  if (incomplete) return []
 
-  if (
-    raw.includeconf !== undefined ||
-    inSection('includeconf') ||
-    unrecognizedSection(raw)
-  )
-    return []
-
-  const negated = (key: string) =>
-    raw[`no${key}`] !== undefined || inSection(`no${key}`)
   const passPeers =
     !negated('addnode') && (network === 'mainnet' || !inSection('addnode'))
   const passWallets =
@@ -622,5 +644,32 @@ export function bitcoinConfArgs(
         (name) => name && !name.includes('/') && name !== '.' && name !== '..',
       )
       .map((name) => `-wallet=${name === 'wallet.dat' ? '' : name}`),
+  ]
+}
+
+/** Supplies Peer onion addresses without overriding manual announcement policy. */
+export function onionArgs(
+  conf: T.DeepPartial<typeof fullConfigSpec._TYPE> | null,
+  network: Network,
+  onions: string[],
+  torOnly: boolean,
+  nonDefaultListen: boolean,
+): string[] {
+  if (!conf || nonDefaultListen || onions.length === 0) return []
+  const { has, inSection, negated, incomplete } = userOptions(conf, network)
+  if (
+    incomplete ||
+    has('connect') ||
+    inSection('onlynet') ||
+    ['externalip', 'listen', 'onlynet'].some(negated)
+  )
+    return []
+
+  // An automatic externalip must not change clearnet discovery.
+  const keepDiscover =
+    !torOnly && !['discover', 'externalip', 'proxy'].some(has)
+  return [
+    ...onions.map((onion) => `-externalip=${onion}`),
+    ...(keepDiscover ? ['-discover=1'] : []),
   ]
 }

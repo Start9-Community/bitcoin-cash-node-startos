@@ -1,6 +1,8 @@
 import { setupManifest } from '@start9labs/start-sdk'
 import { long, short } from './i18n'
 
+export const bchnImageId = 'bitcoin-cash-node'
+
 export const manifest = setupManifest({
   id: 'bitcoincashd',
   title: 'Bitcoin Cash Node (BCHN)',
@@ -12,8 +14,8 @@ export const manifest = setupManifest({
   description: { short, long },
   volumes: ['main', 'public'],
   images: {
-    'bitcoin-cash-node': {
-      source: { dockerTag: 'mainnet/bitcoin-cash-node:v29.0.0' },
+    [bchnImageId]: {
+      source: { dockerBuild: {} },
       arch: ['x86_64', 'aarch64'],
     },
   },

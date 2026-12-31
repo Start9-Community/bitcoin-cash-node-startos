@@ -1,7 +1,27 @@
 import { FileHelper, T, z } from '@start9labs/start-sdk'
+import { execFile } from 'node:child_process'
+import {
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+} from 'node:fs/promises'
+import { promisify } from 'node:util'
 import { totalmem } from 'os'
+import { bchnImageId } from '../manifest'
 import { sdk } from '../sdk'
-import { confSection, dspZmqBundle, Network, zmqBundle } from '../utils'
+import {
+  confSection,
+  dspZmqBundle,
+  mainMounts,
+  Network,
+  rootDir,
+  zmqBundle,
+} from '../utils'
 
 // INI coercion helpers: INI parsing returns strings, with duplicate keys producing arrays.
 const iniString = z
@@ -60,7 +80,6 @@ export const shape = z.looseObject({
   minrelaytxfee: iniNumber,
   mempoolexpiry: iniNumber,
   persistmempool: iniBoolean,
-  excessiveblocksize: iniNumber,
   doublespendproof: iniBoolean,
   dbcache: iniNumber,
   dbbatchsize: iniNumber,
@@ -73,14 +92,22 @@ export const shape = z.looseObject({
   wallet: iniStringArray,
 })
 
-function stringifyPrimitives(a: unknown): unknown {
-  if (a && typeof a === 'object') {
-    if (Array.isArray(a)) return a.map(stringifyPrimitives)
+const obsoleteBlockSizeKey = /^(?:[^.]*\.)?(?:no)?excessiveblocksize$/
+
+function isConfigSection(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function encodeBchnConfigValues(a: unknown): unknown {
+  if (Array.isArray(a)) return a.map(encodeBchnConfigValues)
+  if (isConfigSection(a)) {
     return Object.fromEntries(
-      Object.entries(a as Record<string, unknown>).map(([k, v]) => [
-        k,
-        stringifyPrimitives(v),
-      ]),
+      Object.entries(a)
+        .filter(
+          ([key, value]) =>
+            isConfigSection(value) || !obsoleteBlockSizeKey.test(key),
+        )
+        .map(([key, value]) => [key, encodeBchnConfigValues(value)]),
     )
   } else if (typeof a === 'boolean') {
     return a ? 1 : 0
@@ -300,20 +327,6 @@ export const fullConfigSpec = InputSpec.of({
     placeholder: '336',
   }),
 
-  // ── Block Policy ──────────────────────────────────────────────────────────
-  excessiveblocksize: Value.number({
-    name: 'Excessive Block Size',
-    description:
-      'Max accepted block size in bytes. BCHN default: 32000000 (32 MB).',
-    required: false,
-    default: null,
-    min: 1000000,
-    max: null,
-    integer: true,
-    units: 'bytes',
-    placeholder: '32000000',
-  }),
-
   // ── Advanced ──────────────────────────────────────────────────────────────
   blocknotify: Value.text({
     name: 'Block Notify Script',
@@ -364,7 +377,6 @@ function fileToForm(
     maxmempool,
     minrelaytxfee,
     mempoolexpiry,
-    excessiveblocksize,
     dbcache,
     dbbatchsize,
     blocknotify,
@@ -400,7 +412,6 @@ function fileToForm(
     maxmempool,
     minrelaytxfee: Number(relayFeeText(minrelaytxfee)) || undefined,
     mempoolexpiry,
-    excessiveblocksize,
     dbcache,
     dbbatchsize,
     blocknotify: blocknotify?.trim() || undefined,
@@ -428,7 +439,6 @@ function formToFile(
     maxmempool,
     minrelaytxfee,
     mempoolexpiry,
-    excessiveblocksize,
     dbcache,
     dbbatchsize,
     blocknotify,
@@ -484,7 +494,6 @@ function formToFile(
     maxmempool: maxmempool ?? undefined,
     minrelaytxfee: relayFeeText(minrelaytxfee),
     mempoolexpiry: mempoolexpiry ?? undefined,
-    excessiveblocksize: excessiveblocksize ?? undefined,
     dbcache: dbcache ?? undefined,
     dbbatchsize: dbbatchsize ?? undefined,
     // The ini library reads only quoted values back unchanged, and quotes one
@@ -509,7 +518,7 @@ export const bitcoinConfFile = FileHelper.ini(
     // something touches the file, as chattr in the nocow step does.
     onRead: (a) => fileToForm(shape.parse(structuredClone(a))),
     onWrite: (a) =>
-      stringifyPrimitives(formToFile(a)) as Record<string, unknown>,
+      encodeBchnConfigValues(formToFile(a)) as Record<string, unknown>,
   },
 )
 
@@ -522,31 +531,250 @@ function defaultSection(text: string) {
   return section < 0 ? text : text.slice(0, section)
 }
 
+const execFileAsync = promisify(execFile)
+
+type BchnConfigFile = { path: Buffer; text: string }
+
+/** A Latin-1 byte view of a regular file in the main volume. */
+async function readBchnConfigFile(
+  path: Buffer,
+): Promise<BchnConfigFile | null> {
+  const target = await realpath(path, { encoding: 'buffer' }).catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null
+      throw error
+    },
+  )
+  if (!target) return null
+  const base = await realpath(sdk.volumes.main.path, { encoding: 'buffer' })
+  if (!target.toString('latin1').startsWith(`${base.toString('latin1')}/`))
+    return null
+  if (!(await stat(target)).isFile()) return null
+  return { path: target, text: await readFile(target, 'latin1') }
+}
+
+async function syncDirectory(path: string) {
+  const directory = await open(Buffer.from(path, 'latin1'), 'r')
+  try {
+    await directory.sync()
+  } finally {
+    await directory.close()
+  }
+}
+
+async function isDirectory(path: Buffer) {
+  return lstat(path).then(
+    (entry) => entry.isDirectory(),
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return false
+      throw error
+    },
+  )
+}
+
+/** Reclaims interrupted writes only inside package-owned staging directories. */
+async function configStagingDirectory(parent: string) {
+  for (let index = 0; ; index++) {
+    const path = `${parent}/.startos-bchn-config-${index}`
+    const directory = Buffer.from(path, 'latin1')
+    const owner = Buffer.from(`${path}/.owned-by-bitcoincashd`, 'latin1')
+    try {
+      await mkdir(directory, { mode: 0o700 })
+      await mkdir(owner, { mode: 0o700 })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      if (!(await isDirectory(directory)) || !(await isDirectory(owner)))
+        continue
+    }
+    await syncDirectory(path)
+    await syncDirectory(parent)
+    return path
+  }
+}
+
+/** Replaces the bytes of a stopped service's config file atomically. */
+async function writeBchnConfigFile(file: BchnConfigFile, text: string) {
+  if (text === file.text) return
+  const path = file.path.toString('latin1')
+  const parent = path.slice(0, path.lastIndexOf('/'))
+  const staging = await configStagingDirectory(parent)
+  const temp = Buffer.from(`${staging}/replacement`, 'latin1')
+  await rm(temp, { force: true })
+  const handle = await open(temp, 'wx', 0o600)
+  try {
+    try {
+      await handle.writeFile(text, 'latin1')
+      // The sentinel preserves trailing newlines in file names.
+      await execFileAsync('sh', [
+        '-ec',
+        `source=$(printf '%s' "$1" | base64 -d; printf .)
+         target=$(printf '%s' "$2" | base64 -d; printf .)
+         cp --attributes-only --preserve=mode,ownership,xattr -- "\${source%.}" "\${target%.}"`,
+        'bchn-config-attrs',
+        file.path.toString('base64'),
+        temp.toString('base64'),
+      ])
+      await handle.sync()
+    } finally {
+      await handle.close()
+    }
+    await rename(temp, file.path)
+    await syncDirectory(parent)
+    await syncDirectory(staging)
+  } finally {
+    await rm(temp, { force: true })
+  }
+}
+
+function repairLegacyRelayFeeLine(text: string) {
+  return text.replace(
+    // BCHN trims carriage returns around keys and values.
+    /^([ \t\r]*)(minrelaytxfee[ \t\r]*=[ \t\r]*)([^#\n]*?)([ \t\r]*(?:#[^\n]*)?)(?=\n?$)/,
+    (
+      line: string,
+      indent: string,
+      key: string,
+      value: string,
+      tail: string,
+    ) => {
+      if (!decimalLiteral.test(value)) return line
+      const fee = Number(value)
+      if (!Number.isFinite(fee) || (fee > 0 && bchnAmount.test(value)))
+        return line
+      const fixed = relayFeeText(fee)
+      if (fixed && !bchnAmount.test(fixed)) return line
+      return `${indent}${fixed ? key + fixed : ''}${tail}`
+    },
+  )
+}
+
 /** Repairs legacy default-section fees without reserializing other settings. */
-export function repairLegacyRelayFee(effects: T.Effects) {
-  return bitcoinConfText.update(effects, (text) => {
-    if (text === null) return null
-    const defaults = defaultSection(text)
-    const repaired = defaults.replace(
-      /^([ \t]*)(minrelaytxfee[ \t]*=[ \t]*)([^#\r\n]*?)([ \t]*(?:#[^\r\n]*)?)(?=\r?$)/gm,
-      (
-        line: string,
-        indent: string,
-        key: string,
-        value: string,
-        tail: string,
-      ) => {
-        if (!decimalLiteral.test(value)) return line
-        const fee = Number(value)
-        if (!Number.isFinite(fee) || (fee > 0 && bchnAmount.test(value)))
-          return line
-        const fixed = relayFeeText(fee)
-        if (fixed && !bchnAmount.test(fixed)) return line
-        return `${indent}${fixed ? key + fixed : ''}${tail}`
-      },
+export async function repairLegacyRelayFee() {
+  const config = await readBchnConfigFile(Buffer.from(bitcoinConfText.path))
+  if (!config) return
+  const repaired = [...bchnConfigLines(config.text)]
+    .map(({ line, key }) =>
+      key === 'minrelaytxfee' ? repairLegacyRelayFeeLine(line) : line,
     )
-    return repaired === defaults ? null : repaired + text.slice(defaults.length)
-  })
+    .join('')
+  await writeBchnConfigFile(config, repaired)
+}
+
+const bchnConfigWhitespace = /^[ \t\r\n]+|[ \t\r\n]+$/g
+
+function* bchnConfigLines(text: string) {
+  let prefix = ''
+  for (const [line] of text.matchAll(/[^\n]*\n|[^\n]+$/g)) {
+    const content = line.split('#', 1)[0].replace(bchnConfigWhitespace, '')
+    const equalsAt = content.indexOf('=')
+    if (content.startsWith('[') && content.endsWith(']')) {
+      prefix = `${content.slice(1, -1)}.`
+    } else if (!content.startsWith('-') && equalsAt > 0) {
+      const key = content.slice(0, equalsAt).replace(bchnConfigWhitespace, '')
+      const value = content
+        .slice(equalsAt + 1)
+        .replace(bchnConfigWhitespace, '')
+      yield { line, key: prefix + key, value }
+      continue
+    }
+    yield { line, key: '', value: '' }
+  }
+}
+
+const includePrefixes = new Set([
+  '',
+  ...Object.values(confSection).map((section) => `${section}.`),
+])
+
+function directIncludes(text: string) {
+  const byPrefix = new Map<string, string[]>()
+  for (const { key, value } of bchnConfigLines(text)) {
+    const match = /^(.*\.)?(no)?includeconf$/.exec(key)
+    if (!match) continue
+    const prefix = match[1] ?? ''
+    if (!includePrefixes.has(prefix)) continue
+    const negated =
+      match[2] && (value === '' || /^[ \t\r\v\f]*[+-]?0*[1-9]/.test(value))
+    if (negated) {
+      byPrefix.delete(prefix)
+      continue
+    }
+    const paths = byPrefix.get(prefix) ?? []
+    // A false noincludeconf adds an include named "1".
+    paths.push(match[2] ? '1' : value)
+    byPrefix.set(prefix, paths)
+  }
+  return [...new Set([...byPrefix.values()].flat())]
+}
+
+/** Returns direct include targets that resolve within BCHN's mounted main volume. */
+async function localIncludeFiles(effects: T.Effects, paths: string[]) {
+  if (paths.length === 0) return []
+  const mountPrefix = `${rootDir}/`
+  const input = Buffer.from(
+    paths
+      .map((path) => {
+        const absolute = path.startsWith('/') ? path : mountPrefix + path
+        return absolute.split('\0', 1)[0] + '\0'
+      })
+      .join(''),
+    'latin1',
+  )
+  const { exitCode, stdout } = await sdk.SubContainer.withTemp(
+    effects,
+    { imageId: bchnImageId },
+    mainMounts,
+    'config-migration',
+    (sub) =>
+      sub.exec(
+        [
+          'bash',
+          '-o',
+          'pipefail',
+          '-c',
+          'xargs -0 -r realpath -ez -- | base64 -w0',
+        ],
+        { input },
+      ),
+  )
+  // xargs returns 123 if an include cannot be resolved.
+  if (exitCode !== 0 && exitCode !== 123) {
+    throw new Error('Failed to resolve BCHN config includes')
+  }
+  const resolved = Buffer.from(stdout.toString(), 'base64').toString('latin1')
+  return resolved
+    .split('\0')
+    .filter((target) => target.startsWith(mountPrefix))
+    .map((target) =>
+      Buffer.from(
+        sdk.volumes.main.subpath(target.slice(mountPrefix.length)),
+        'latin1',
+      ),
+    )
+}
+
+function withoutExcessiveBlockSize(text: string) {
+  return [...bchnConfigLines(text)]
+    .filter(({ key }) => !obsoleteBlockSizeKey.test(key))
+    .map(({ line }) => line)
+    .join('')
+}
+
+/** Removes only obsolete assignment lines from volume-local BCHN config files. */
+export async function removeExcessiveBlockSize(effects: T.Effects) {
+  const primary = await readBchnConfigFile(Buffer.from(bitcoinConfText.path))
+  if (!primary) return
+  const paths = await localIncludeFiles(effects, directIncludes(primary.text))
+  const edited = new Set([primary.path.toString('latin1')])
+  await writeBchnConfigFile(primary, withoutExcessiveBlockSize(primary.text))
+  for (const path of paths) {
+    const file = await readBchnConfigFile(path)
+    if (!file) continue
+    const canonical = file.path.toString('latin1')
+    if (edited.has(canonical)) continue
+    await writeBchnConfigFile(file, withoutExcessiveBlockSize(file.text))
+    edited.add(canonical)
+  }
 }
 
 /** The decoded form command, or null for commands BCHN reads natively. */
@@ -580,10 +808,7 @@ function unrecognizedSection(raw: Record<string, unknown>): boolean {
   return Object.entries(raw).some(
     ([key, value]) =>
       key.startsWith('[') ||
-      (!!value &&
-        typeof value === 'object' &&
-        !Array.isArray(value) &&
-        unrecognizedSection(value as Record<string, unknown>)),
+      (isConfigSection(value) && unrecognizedSection(value)),
   )
 }
 
